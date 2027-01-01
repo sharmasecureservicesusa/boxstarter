@@ -412,6 +412,23 @@ Describe "Call-Chocolatey" {
         }
     }
 
+    context "when not verbose" {
+        $script:passedArgs = ""
+        Mock Invoke-LocalChocolatey { $script:passedArgs = $chocoArgs }
+        $global:VerbosePreference="SilentlyContinue"
+        choco Install pkg
+        $global:VerbosePreference | Should Be "SilentlyContinue"
+
+        it "passes expected params" {
+            $passedArgs.count | Should Be 5
+            $passedArgs[0] | Should Be "Install"
+            $passedArgs[1] | Should Be "pkg"
+            $passedArgs[2] | Should Be "-Source"
+            # $passedArgs[3] -> feeds, may differ from system to system
+            $passedArgs[4] | Should Be "-y"
+        }
+    }
+
     context "when verbose" {
         $script:passedArgs = ""
         Mock Invoke-LocalChocolatey { $script:passedArgs = $chocoArgs }
@@ -490,6 +507,32 @@ Describe "Call-Chocolatey" {
             $passedArgs[2] | Should Be "-y" # passed -y is after package because of the reordering
             $passedArgs[3] | Should Be "--source"
             $passedArgs[4] | Should Be "blah"
+        }
+    }
+
+}
+
+Describe "Boxstarter Chocolatey edge cases" {
+
+    context "calls chocolatey with arbitrary package" {
+        $script:passedArgs = ""
+        Mock Call-Chocolatey {$global:LASTEXITCODE=0}
+
+        choco Install foobar -force:$false
+
+        it "passes expected params" {
+            Assert-MockCalled Call-Chocolatey -times 1
+        }
+    }
+
+    context "does NOT call chocolatey for installing chocolatey" {
+        $script:passedArgs = ""
+        Mock Call-Chocolatey {$global:LASTEXITCODE=0}
+
+        choco Install chocolatey -force:$false
+
+        it "passes expected params" {
+            Assert-MockCalled Call-Chocolatey -times 0
         }
     }
 

@@ -72,7 +72,10 @@ Get-PackageRoot
     <version>1.0.0</version>
     <authors></authors>
     <owners></owners>
-    <description>Package description</description>
+    <projectUrl>https://boxstarter.org</projectUrl>
+    <description>
+Package description, should be longer than 19 characters to pass CCR package validator
+    </description>
     <tags>Tag1 Tag2</tags>
   </metadata>
 </package>
@@ -97,9 +100,9 @@ Get-PackageRoot
     $installScript=@"
 try {
 
-    Write-ChocolateySuccess '$name'
+  Write-Host "Hello, $name"
 } catch {
-  Write-ChocolateyFailure '$name' `$(`$_.Exception.Message)
+  # throw an exception when something fails
   throw
 }
 "@

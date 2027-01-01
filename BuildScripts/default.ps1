@@ -1,96 +1,171 @@
 $psake.use_exit_on_error = $true
-properties {
-    $baseDir = (Split-Path -parent $psake.build_script_dir)
-    if(Get-Command Git -ErrorAction SilentlyContinue) {
-        $list = [System.Collections.ArrayList]::new()
-        git tag | Where-Object { $_ -match '^[0-9\.]*$' } | ForEach-Object { $list.Add([Version]::new($_)) } | Out-Null
-        $list.Sort()
-        $versionTag = $list[$list.Count-1].ToString()
-        $version = $versionTag + "."
-        $version += (git log $($version + '..') --pretty=oneline | measure-object).Count
-        $changeset = (git log -1 $($versionTag + '..') --pretty=format:%H)
-        if($changeset -eq $null) {
-            $changeset = (git log -1 --pretty=format:%H)
-        }
+
+function Test-IsReleaseBuildOS {
+    (-Not ($PSVersionTable.PSEdition -eq 'Core' -And $PSVersionTable.Platform -ne 'Windows'))
+}
+
+Properties {
+    $script:baseDir = (Split-Path -Parent $psake.build_script_dir)
+    $script:counter = $buildCounter
+
+    $tagName = git tag -l --points-at HEAD
+
+    $script:isTagged = if ($tagName) {
+        Write-Host "Found tag ${'$'}tagName"
+        $true
     }
     else {
-        $version="1.0.0"
+        Write-Host 'No tag found for current commit'
+        $false
     }
-    $nugetExe = "$env:ChocolateyInstall\bin\nuget.exe"
-    $ftpHost="waws-prod-bay-001.ftp.azurewebsites.windows.net"
-    $msbuildExe="${env:programFiles(x86)}\Microsoft Visual Studio\2017\BuildTools\MSBuild\15.0\Bin\msbuild.exe"
-    $reportUnitExe = "$env:ChocolateyInstall\bin\ReportUnit.exe"
+
+    $script:version = '1.0.0'
+    $script:packageVersion = $version
+    $script:informationalVersion = $version
+    $script:changeset = 'abcdef'
+    $script:7z = if ( Test-IsReleaseBuildOS ) { "$env:chocolateyInstall/bin/7za.exe" } else { '7za' }
+    $script:nugetExe = "$env:ChocolateyInstall/bin/nuget.exe"
+    $script:msbuildExe = "${env:programFiles(x86)}/Microsoft Visual Studio/2017/BuildTools/MSBuild/15.0/Bin/msbuild.exe"
+    $script:reportUnitExe = "$env:ChocolateyInstall/bin/ReportUnit.exe"
+    $script:gitVersionExe = if (Test-IsReleaseBuildOS) { "$env:ChocolateyInstall/lib/GitVersion.Portable/tools/gitversion.exe" } else { 'gitversion' }
+
+    $script:boxstarterModules = @(
+        'Azure',
+        'Bootstrapper',
+        'Chocolatey',
+        'Common',
+        'HyperV',
+        'TestRunner',
+        'WinConfig' 
+    )
 }
 
 Task default -depends Build
-Task Build -depends Build-Clickonce, Build-Web, Install-ChocoLib, Test, Package
-Task Deploy -depends Build, Deploy-DownloadZip, Deploy-Bootstrapper, Publish-Clickonce, Update-Homepage -description 'Versions, packages and pushes to MyGet'
-Task Package -depends Clean-Artifacts, Version-Module, Install-ChocoLib, Create-ModuleZipForRemoting, Pack-NuGet, Package-DownloadZip -description 'Versions the psd1 and packs the module and example package'
-Task Push-Public -depends Push-Chocolatey, Push-Github, Publish-Web
+Task Build -depends Run-GitVersion, Build-Clickonce, Get-ChocolateyNugetPkg, Test, Package
+Task Deploy -depends Build, Publish-Clickonce -description 'Versions, packages and pushes'
+Task Compile-Modules-Only -depends Clean-Artifacts, Compile-Modules # just for testing, probably remove once done!
+Task Package -depends Clean-Artifacts, Version-Module, Get-ChocolateyNugetPkg, Create-ModuleZipForRemoting, Pack-Chocolatey, Package-DownloadZip -description 'Versions the psd1 and packs the module and example package'
 Task All-Tests -depends Test, Integration-Test
-Task Quick-Deploy -depends Build-Clickonce, Build-web, Package, Deploy-DownloadZip, Deploy-Bootstrapper, Publish-Clickonce, Update-Homepage
+Task Quick-Deploy -depends Run-GitVersion, Build-Clickonce, Package, Publish-Clickonce
 
-task Create-ModuleZipForRemoting {
-    if (Test-Path "$basedir\Boxstarter.Chocolatey\Boxstarter.zip") {
-      Remove-Item "$baseDir\Boxstarter.Chocolatey\boxstarter.zip" -Recurse -Force
+Task Run-GitVersion {
+    Write-Host 'Testing to see if running on TeamCity...'
+
+    if ($env:TEAMCITY_VERSION) {
+        Write-Host 'Running on TeamCity.'
+
+        Write-Host 'Running GitVersion with output type build server...'
+        . $gitVersionExe /output buildserver /nocache /nofetch
+
+        Write-Host 'Running GitVersion again with output type json...'
+        $output = . $gitVersionExe /output json /nocache /nofetch
     }
-    if(!(Test-Path "$baseDir\buildArtifacts")){
-        mkdir "$baseDir\buildArtifacts"
+    else {
+        Write-Host 'Not running on TeamCity.'
+
+        Write-Host 'Running GitVersion with output type json...'
+
+        $output = . $gitVersionExe /output json /nocache
     }
-    Remove-Item "$env:temp\Boxstarter.zip" -Force -ErrorAction SilentlyContinue
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.Common" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.WinConfig" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.bootstrapper" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.chocolatey" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.config" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\LICENSE.txt" | Out-Null
-    ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\NOTICE.txt" | Out-Null
-    if($taskList -eq 'test'){
-      ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\buildartifacts\Boxstarter.zip" "$basedir\Chocolatey" | Out-Null
+
+    Write-Host 'Writing output variable...'
+    Write-Host $output
+
+    $joined = $output -join "`n"
+    Write-Host 'Writing joined variable...'
+    Write-Host $joined
+
+    $versionInfo = $joined | ConvertFrom-Json
+
+    $sha = $versionInfo.Sha.Substring(0, 8)
+    $majorMinorPatch = $versionInfo.MajorMinorPatch
+    $buildDate = Get-Date -Format 'yyyyMMdd'
+    $script:changeset = $versionInfo.Sha
+    $script:version = $versionInfo.AssemblySemVer
+
+    # Having a pre-release label of greater than 10 characters can cause problems when trying to run choco pack.
+    # Since we typically only see this when building a local feature branch, or a PR, let's just trim it down to
+    # the 10 character limit, and move on.
+    if ($versionInfo.PreReleaseLabel -And $versionInfo.PreReleaseLabel.Length -gt 10) {
+        $prerelease = $versionInfo.PreReleaseLabel.Replace('-', '').Substring(0, 10)
     }
-    Move-Item "$basedir\buildartifacts\Boxstarter.zip" "$basedir\boxstarter.chocolatey\Boxstarter.zip"
+
+    # Chocolatey doesn't support a prerelease that starts with a digit.
+    # If we see a digit here, merely replace it with an `a` to get around this.
+    if ($prerelease -match '^/d') {
+        $prerelease = "a$($prerelease.Substring(1,9))"
+    }
+
+    if ($isTagged) {
+        $script:packageVersion = $versionInfo.LegacySemVer
+        $script:informationalVersion = $versionInfo.InformationalVersion
+    }
+    else {
+        $script:packageVersion = "$majorMinorPatch" + $(if ($prerelease) { "-$prerelease" } else { '-rc' }) + "-$buildDate" + $(if ($counter) { "-$counter" })
+        $script:informationalVersion = "$majorMinorPatch" + $(if ($prerelease) { "-$prerelease" } else { '-rc' }) + "-$buildDate-$sha"
+    }
+
+    Write-Host "Assembly Semantic Version: $version"
+    Write-Host "Assembly Informational Version: $informationalVersion"
+    Write-Host "Package Version: $packageVersion"
+
+    Write-Host "##teamcity[buildNumber '$packageVersion']"
 }
 
-task Build-ClickOnce -depends Install-MSBuild, Install-Win8SDK, Restore-NuGetPackages {
+Task Create-ModuleZipForRemoting -depends Compile-Modules, Get-ChocolateyNugetPkg {
+    if (Test-Path "$baseDir/Boxstarter.Chocolatey/Boxstarter.zip") {
+        Remove-Item "$baseDir/Boxstarter.Chocolatey/Boxstarter.zip" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (!(Test-Path "$baseDir/buildArtifacts")) {
+        New-Item -ItemType Directory "$baseDir/buildArtifacts" | Out-Null
+    }
+    Remove-Item "$env:temp/Boxstarter.zip" -Force -ErrorAction SilentlyContinue
+    $boxstarterZip = "$baseDir/buildArtifacts/Boxstarter.zip"
+
+    @('Common', 'WinConfig', 'Bootstrapper', 'Chocolatey') | ForEach-Object {
+        ."$7z" a -tzip "$boxstarterZip" "$baseDir/buildArtifacts/tempNuGetFolders/Boxstarter.$_" | Out-Null
+    }
+
+    ."$7z" a -tzip "$boxstarterZip" "$baseDir/Boxstarter.config" | Out-Null
+    ."$7z" a -tzip "$boxstarterZip" "$baseDir/LICENSE.txt" | Out-Null
+    ."$7z" a -tzip "$boxstarterZip" "$baseDir/NOTICE.txt" | Out-Null
+    if ($taskList -eq 'test') {
+        ."$7z" a -tzip $boxstarterZip "$basedir/Chocolatey" | Out-Null
+    }
+    Copy-Item $boxstarterZip "$baseDir/buildArtifacts/tempNuGetFolders/Boxstarter.Chocolatey/"
+    Move-Item $boxstarterZip "$basedir/Boxstarter.Chocolatey/Boxstarter.zip"
+}
+
+Task Build-ClickOnce -depends Install-MSBuild, Install-Win8SDK, Restore-NuGetPackages -precondition { Test-IsReleaseBuildOS } {
     Update-AssemblyInfoFiles $version $changeset
-    exec { .$msbuildExe "$baseDir\Boxstarter.ClickOnce\Boxstarter.WebLaunch.csproj" /t:Clean /v:minimal }
-    exec { .$msbuildExe "$baseDir\Boxstarter.ClickOnce\Boxstarter.WebLaunch.csproj" /t:Build /v:minimal }
+    Exec { .$msbuildExe "$baseDir/Boxstarter.ClickOnce/Boxstarter.WebLaunch.csproj" /t:Clean /v:minimal }
+    Exec { .$msbuildExe "$baseDir/Boxstarter.ClickOnce/Boxstarter.WebLaunch.csproj" /t:Build /v:minimal }
 }
 
-task Build-Web -depends Install-MSBuild, Restore-NuGetPackages {
-    exec { .$msbuildExe "$baseDir\Web\Web.csproj" /t:Clean /v:minimal }
-    exec { .$msbuildExe "$baseDir\Web\Web.csproj" /t:Build /v:minimal /p:DownloadNuGetExe="true" }
-    Copy-Item "$baseDir\packages\bootstrap.3.0.2\content\*" "$baseDir\Web" -Recurse -Force -ErrorAction SilentlyContinue
+Task Publish-ClickOnce -depends Install-MSBuild {
+    Exec { .$msbuildExe "$baseDir/Boxstarter.ClickOnce/Boxstarter.WebLaunch.csproj" /t:Publish /v:minimal /p:ApplicationVersion="$version" }
+    Remove-Item "$basedir/web/Launch" -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory "$basedir/web/Launch" | Out-Null
+    Set-Content "$basedir/web/Launch/.gitattributes" -Value '* -text'
+    Copy-Item "$basedir/Boxstarter.Clickonce/bin/Debug/App.Publish/*" "$basedir/web/Launch" -Recurse -Force
 }
 
-task Publish-ClickOnce -depends Install-MSBuild {
-    exec { .$msbuildExe "$baseDir\Boxstarter.ClickOnce\Boxstarter.WebLaunch.csproj" /t:Publish /v:minimal /p:ApplicationVersion="$version.0" }
-    Remove-Item "$basedir\web\Launch" -Recurse -Force -ErrorAction SilentlyContinue
-    MkDir "$basedir\web\Launch"
-    Set-Content "$basedir\web\Launch\.gitattributes" -Value "* -text"
-    Copy-Item "$basedir\Boxstarter.Clickonce\bin\Debug\App.Publish\*" "$basedir\web\Launch" -Recurse -Force
-}
-
-task Publish-Web -depends Install-MSBuild, Install-WebDeploy {
-    exec { .$msbuildExe "$baseDir\Web\Web.csproj" /p:DeployOnBuild=true /p:PublishProfile="boxstarter - Web Deploy" /p:VisualStudioVersion=12.0 /p:Password=$env:BOXSTARTER_PUBLISH_PASSWORD }
-}
-
-Task Test -depends Install-ChocoLib, Pack-NuGet, Create-ModuleZipForRemoting {
+Task Test -depends Get-ChocolateyNugetPkg, Pack-Chocolatey  {
     Push-Location "$baseDir"
-    $pesterDir = "$env:ChocolateyInstall\lib\Pester"
-    $pesterTestResultsFile = "$baseDir\buildArtifacts\TestResults.xml"
-    $pesterTestResultsHtmlFile = "$baseDir\buildArtifacts\TestResults.html"
+    $pesterDir = "$env:ChocolateyInstall/lib/Pester"
+    $pesterTestResultsFile = "$baseDir/buildArtifacts/TestResults.xml"
+    $pesterTestResultsHtmlFile = "$baseDir/buildArtifacts/TestResults.html"
 
-    if($testName){
-        ."$pesterDir\tools\bin\Pester.bat" $baseDir/Tests -testName $testName -OutputFile $pesterTestResultsFile -OutputFormat NUnitXml
+    if ($testName) {
+        ."$pesterDir/tools/bin/Pester.bat" $baseDir/Tests -testName $testName -OutputFile $pesterTestResultsFile -OutputFormat NUnitXml
     }
-    else{
-        ."$pesterDir\tools\bin\Pester.bat" $baseDir/Tests -OutputFile $pesterTestResultsFile -OutputFormat NUnitXml
+    else {
+        ."$pesterDir/tools/bin/Pester.bat" $baseDir/Tests -OutputFile $pesterTestResultsFile -OutputFormat NUnitXml
     }
 
-    if($LastExitCode -ne 0) {
+    if ($LastExitCode -ne 0) {
         # Generate HTML version of report
-        if(Test-Path $pesterTestResultsFile) {
+        if (Test-Path $pesterTestResultsFile) {
             .$reportUnitExe $pesterTestResultsFile $pesterTestResultsHtmlFile
         }
 
@@ -100,243 +175,234 @@ Task Test -depends Install-ChocoLib, Pack-NuGet, Create-ModuleZipForRemoting {
     Pop-Location
 }
 
-Task Integration-Test -depends Pack-NuGet, Create-ModuleZipForRemoting {
+Task Integration-Test -depends Pack-Chocolatey, Create-ModuleZipForRemoting {
     Push-Location "$baseDir"
-    $pesterDir = "$env:ChocolateyInstall\lib\Pester"
-    if($testName){
-        exec {."$pesterDir\tools\bin\Pester.bat" $baseDir/IntegrationTests -testName $testName}
+    $pesterDir = "$env:ChocolateyInstall/lib/Pester"
+    if ($testName) {
+        Exec { ."$pesterDir/tools/bin/Pester.bat" $baseDir/IntegrationTests -testName $testName }
     }
-    else{
-        exec {."$pesterDir\tools\bin\Pester.bat" $baseDir/IntegrationTests }
+    else {
+        Exec { ."$pesterDir/tools/bin/Pester.bat" $baseDir/IntegrationTests }
     }
     Pop-Location
 }
 
 Task Version-Module -description 'Stamps the psd1 with the version and last changeset SHA' {
-    Get-ChildItem "$baseDir\**\*.psd1" | ForEach-Object {
-       $path = $_
+    Get-ChildItem "$baseDir/**/*.psd1" | ForEach-Object {
+        $path = $_
         (Get-Content $path) |
-            ForEach-Object {$_ -replace "^ModuleVersion = '.*'`$", "ModuleVersion = '$version'" } |
-                ForEach-Object {$_ -replace "^PrivateData = '.*'`$", "PrivateData = '$changeset'" } |
-                    Set-Content $path
+        ForEach-Object { $_ -replace "^ModuleVersion = '.*'`$", "ModuleVersion = '$version'" } |
+        ForEach-Object { $_ -replace "^PrivateData = '.*'`$", "PrivateData = '$changeset'" } |
+        Set-Content $path
     }
-    (Get-Content "$baseDir\BuildScripts\bootstrapper.ps1") |
-        ForEach-Object {$_ -replace "Version = .*`$", "Version = `"$version`"," } |
-            Set-Content "$baseDir\BuildScripts\bootstrapper.ps1"
+    (Get-Content "$baseDir/BuildScripts/bootstrapper.ps1") |
+    ForEach-Object { $_ -replace "Version = .*`$", "Version = `"$packageVersion`"," } |
+    Set-Content "$baseDir/BuildScripts/bootstrapper.ps1"
 }
 
 Task Clean-Artifacts {
-    if (Test-Path "$baseDir\buildArtifacts") {
-      Remove-Item "$baseDir\buildArtifacts" -Recurse -Force
+    if (Test-Path "$baseDir/buildArtifacts") {
+        Remove-Item "$baseDir/buildArtifacts" -Recurse -Force
     }
 
-    mkdir "$baseDir\buildArtifacts"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.Azure"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.Bootstrapper"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.Chocolatey"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.Common"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.HyperV"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.TestRunner"
-    mkdir "$baseDir\buildArtifacts\tempNuGetFolders\Boxstarter.WinConfig"
+    New-Item -ItemType Directory "$baseDir/buildArtifacts" | Out-Null
+    New-Item -ItemType Directory "$baseDir/buildArtifacts/tempNuGetFolders" | Out-Null
+    foreach ($mod in $boxstarterModules) {
+        New-Item -ItemType Directory "$baseDir/buildArtifacts/tempNuGetFolders/Boxstarter.$mod" | Out-Null
+    }
+
+    if (Test-Path "$baseDir/Boxstarter.Chocolatey/Boxstarter.zip") {
+        Remove-Item "$baseDir/Boxstarter.Chocolatey/Boxstarter.zip" -Recurse -Force
+    }
+
+    if (Test-Path "$baseDir/Boxstarter.Chocolatey/chocolatey") {
+        Remove-Item "$baseDir/Boxstarter.Chocolatey/chocolatey" -Recurse -Force
+    }
 }
 
-Task Pack-NuGet -depends Sign-PowerShellFiles -description 'Packs the modules and example packages' {
-    if (Test-Path "$baseDir\buildPackages\*.nupkg") {
-      Remove-Item "$baseDir\buildPackages\*.nupkg" -Force
+Task Pack-Chocolatey -depends Compile-Modules, Sign-PowerShellFiles, Create-ModuleZipForRemoting -description 'Packs the modules and example packages' {
+    if (Test-Path "$baseDir/BuildPackages/*.nupkg") {
+        Remove-Item "$baseDir/BuildPackages/*.nupkg" -Force
     }
 
-    PackDirectory "$baseDir\BuildPackages"
-    PackDirectory "$baseDir\BuildScripts\nuget" -AddReleaseNotes
-    Move-Item "$baseDir\BuildScripts\nuget\*.nupkg" "$basedir\buildArtifacts"
+    PackDirectory "$baseDir/BuildPackages"
+    PackDirectory "$baseDir/BuildScripts/nuget" -Version $packageVersion
+    Move-Item "$baseDir/BuildScripts/nuget/*.nupkg" "$basedir/buildArtifacts"
 }
 
 Task Package-DownloadZip -depends Clean-Artifacts {
-    if (Test-Path "$basedir\BuildArtifacts\Boxstarter.*.zip") {
-      Remove-Item "$basedir\BuildArtifacts\Boxstarter.*.zip" -Force
+    if (Test-Path "$basedir/buildArtifacts/Boxstarter.*.zip") {
+        Remove-Item "$basedir/buildArtifacts/Boxstarter.*.zip" -Force
     }
 
-    exec { ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\BuildArtifacts\Boxstarter.$version.zip" "$basedir\LICENSE.txt" }
-    exec { ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\BuildArtifacts\Boxstarter.$version.zip" "$basedir\NOTICE.txt" }
-    exec { ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\BuildArtifacts\Boxstarter.$version.zip" "$basedir\buildscripts\bootstrapper.ps1" }
-    exec { ."$env:chocolateyInstall\bin\7za.exe" a -tzip "$basedir\BuildArtifacts\Boxstarter.$version.zip" "$basedir\buildscripts\Setup.bat" }
+    Exec { ."$7z" a -tzip "$basedir/buildArtifacts/Boxstarter.$packageVersion.zip" "$basedir/LICENSE.txt" }
+    Exec { ."$7z" a -tzip "$basedir/buildArtifacts/Boxstarter.$packageVersion.zip" "$basedir/NOTICE.txt" }
+    Exec { ."$7z" a -tzip "$basedir/buildArtifacts/Boxstarter.$packageVersion.zip" "$basedir/BuildScripts/bootstrapper.ps1" }
+    Exec { ."$7z" a -tzip "$basedir/buildArtifacts/Boxstarter.$packageVersion.zip" "$basedir/BuildScripts/setup.bat" }
 }
 
-Task Deploy-DownloadZip -depends Package-DownloadZip {
-    Remove-Item "$basedir\web\downloads" -Recurse -Force -ErrorAction SilentlyContinue
-    mkdir "$basedir\web\downloads"
-    Copy-Item "$basedir\BuildArtifacts\Boxstarter.$version.zip" "$basedir\web\downloads"
-}
-
-Task Deploy-Bootstrapper {
-    Remove-Item "$basedir\web\bootstrapper.ps1" -Force -ErrorAction SilentlyContinue
-    Copy-Item "$basedir\buildscripts\bootstrapper.ps1" "$basedir\web\bootstrapper.ps1"
-}
-
-Task Push-Chocolatey -description 'Pushes the module to Chocolatey community sfeed' {
-    exec {
-        Get-ChildItem "$baseDir\buildArtifacts\*.nupkg" |
-            ForEach-Object { cpush $_  }
-    }
-}
-
-Task Push-Github {
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12;
-    $headers = @{
-        Authorization = 'Basic ' + [Convert]::ToBase64String(
-            [Text.Encoding]::ASCII.GetBytes("$($env:BOXSTARTER_GITHUB_USERNAME):$($env:BOXSTARTER_GITHUB_TOKEN)"));
-    }
-
-    $releaseNotes = Get-ReleaseNotes
-    $postParams = ConvertTo-Json @{
-        tag_name="v$version"
-        target_commitish=$changeset
-        name="v$version"
-        body=$releaseNotes.DocumentElement.'#text'
-    } -Compress
-
-    $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/chocolatey/boxstarter/releases/latest" -Method GET -Headers $headers
-    if($latest.tag_name -ne "v$version"){
-        Write-Host "Creating release"
-        $response = Invoke-RestMethod -Uri "https://api.github.com/repos/chocolatey/boxstarter/releases" -Method POST -Body $postParams -Headers $headers
-        $uploadUrl = $response.upload_url.replace("{?name,label}","?name=boxstarter.$version.zip")
-    }
-    else {
-        $uploadUrl = $latest.upload_url.replace("{?name,label}","?name=boxstarter.$version.zip")
-    }
-
-    Write-Host "Uploading $basedir\BuildArtifacts\Boxstarter.$version.zip to $uploadUrl"
-    try {
-        Invoke-RestMethod -Uri $uploadUrl -Method POST -ContentType "application/zip" -InFile "$basedir\BuildArtifacts\Boxstarter.$version.zip" -Headers $headers
-    }
-    catch{
-        write-host $_ | Format-List * -force
-    }
-}
-
-task Update-Homepage {
-     $versionPattern="[0-9]+(\.([0-9]+|\*)){1,3}"
-     $filename = "$baseDir\web\App_Code\Helper.cshtml"
-     (Get-Content $filename) | ForEach-Object {$_ -replace $versionPattern, ($version) } | Set-Content $filename
-}
-
-task Get-ClickOnceStats {
-    $creds = Get-Credential
-    mkdir "$basedir\sitelogs" -ErrorAction silentlycontinue
-    Push-Location "$basedir\sitelogs"
-    $ftpScript = @"
-user $($creds.UserName) $($creds.GetNetworkCredential().Password)
-cd LogFiles/http/RawLogs
-mget *
-bye
-"@
-    $ftpScript | ftp -i -n $ftpHost
-    if(!(Test-Path $env:ChocolateyInstall\lib\logparser*)) { choco install logparser --version=2.2.0.1 -y --no-progress }
-    $logParser = "${env:programFiles(x86)}\Log Parser 2.2\LogParser.exe"
-    .$logparser -i:w3c "SELECT Date, EXTRACT_VALUE(cs-uri-query,'package') as package, COUNT(*) as count FROM * where cs-uri-stem = '/launch/Boxstarter.WebLaunch.Application' Group by Date, package Order by Date, package" -rtp:-1
-    Pop-Location
-    Remove-Item "$basedir\sitelogs" -Recurse -Force
-}
-
-task Install-MSBuild {
-    if(!(Test-Path "${env:programFiles(x86)}\Microsoft Visual Studio\2017\BuildTools\MSBuild\15.0\Bin\msbuild.exe")) {
+Task Install-MSBuild -precondition { Test-IsReleaseBuildOS } {
+    if (!(Test-Path "${env:programFiles(x86)}/Microsoft Visual Studio/2017/BuildTools/MSBuild/15.0/Bin/msbuild.exe")) {
         choco install visualstudio2017buildtools -params '--add Microsoft.VisualStudio.Workload.WebBuildTools' --version=15.8.7.0 --no-progress -y
         choco install microsoft-build-tools --version=15.0.26320.2 --no-progress -y
     }
 }
 
-task Install-Win8SDK {
-    if(!(Test-Path "$env:ProgramFiles\Windows Kits\8.1\bin\x64\signtool.exe")) { choco install windows-sdk-8.1 --version=8.100.26654.0 -y --no-progress }
+Task Install-Win8SDK -precondition { Test-IsReleaseBuildOS } {
+    if (!(Test-Path "$env:ProgramFiles/Windows Kits/8.1/bin/x64/signtool.exe")) { choco install windows-sdk-8.1 --version=8.100.26654.0 -y --no-progress }
 }
 
-task Install-WebDeploy {
-    if(!(Test-Path "$env:ProgramW6432\IIS\Microsoft Web Deploy V3")) { choco install webdeploy --version=3.6.20170627 -y --no-progress }
+Task Restore-NuGetPackages -precondition { Test-IsReleaseBuildOS } {
+    Exec { .$nugetExe restore "$baseDir/Boxstarter.sln" -msbuildpath 'C:/Program Files (x86)/Microsoft Visual Studio/2017/BuildTools/MSBuild/15.0/Bin' }
 }
 
-Task Restore-NuGetPackages {
-    exec { .$nugetExe restore "$baseDir\Boxstarter.sln" }
+Task Get-ChocolateyNugetPkg {
+    $chocoNupkgDir = "$basedir/Boxstarter.Chocolatey/chocolatey"
+    New-Item -ItemType Directory $chocoNupkgDir -ErrorAction SilentlyContinue | Out-Null
+    $chocoVersion = '1.1.0'
+    $srcUrl = "https://community.chocolatey.org/api/v2/package/chocolatey/$chocoVersion"
+    $targetFile = "chocolatey.$chocoVersion.nupkg"
+    Push-Location $chocoNupkgDir
+    try {
+        if (-Not (Test-Path $targetFile)) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $srcUrl -OutFile $targetFile
+        }
+    }
+    finally {
+        Pop-Location
+    }
 }
 
-task Install-ChocoLib {
-    exec { .$nugetExe install chocolatey.lib -Version 0.10.5 -OutputDirectory $basedir\Boxstarter.Chocolatey\ }
-    exec { .$nugetExe install log4net -Version 2.0.3 -OutputDirectory $basedir\Boxstarter.Chocolatey\ }
-    MkDir $basedir\Boxstarter.Chocolatey\chocolatey -ErrorAction SilentlyContinue
-    Copy-Item $basedir\Boxstarter.Chocolatey\log4net.2.0.3\lib\net40-full\* $basedir\Boxstarter.Chocolatey\chocolatey -Exclude *.xml
-    Copy-Item $basedir\Boxstarter.Chocolatey\chocolatey.lib.0.10.5\lib\* $basedir\Boxstarter.Chocolatey\chocolatey -Exclude *.xml
-    Remove-Item $basedir\Boxstarter.Chocolatey\log4net.2.0.3 -Recurse -Force
-    Remove-Item $basedir\Boxstarter.Chocolatey\chocolatey.lib.0.10.5 -Recurse -Force
+Task Compile-Modules {
+    $tempNuGetDirectory = "$basedir/buildArtifacts/tempNuGetFolders"
+    $exclude = @('bin', 'obj', '*.pssproj')
+
+    foreach ($mod in $boxstarterModules) {
+        $modSourceDir = "${basedir}/Boxstarter.${mod}"
+        $modTemplateFile = Get-Item -Path "$modSourceDir/Boxstarter.${mod}.psm1"
+        if (Test-Path $modTemplateFile) {
+            Write-Host "> compile $modTemplateFile" -ForegroundColor Magenta
+        }
+        else {
+            throw "expected module $modTemplateFile not found!"
+        }
+
+        $outDir = "$tempNuGetDirectory/Boxstarter.${mod}"
+        $modOutFile = "${outDir}/Boxstarter.${mod}.psm1"
+        if (-Not (Test-Path $outDir)) {
+            New-Item -ItemType Directory $outDir | Out-Null
+        }
+        $modTemplateContent = Get-Content -Path $modTemplateFile -Raw
+
+        # check if module has 'includes'
+        if ($modTemplateContent -match '(?<line># --- INCLUDE (?<pattern>.*))') {
+            $includedFiles = @()
+            $Matches | ForEach-Object { 
+                $includeLine = $_['line']
+                $includePattern = $_['pattern'].Trim()
+
+                $head = "#region RESOVED --- INCLUDE $includePattern"
+                $tail = "#endregion RESOVED --- INCLUDE $includePattern"
+
+                $modIncludes = Get-ChildItem -Path $modSourceDir | Where-Object { $_.Name -like $includePattern } | Sort-Object -Property Name | ForEach-Object {
+                    $includedFiles += $_.FullName # will need later on to _not_ copy these files
+                    "#region file $($_.Name)"
+                    Get-Content $_.FullName -Raw
+                    "#endregion file $($_.Name)"
+                } 
+                $modIncludes = $modIncludes -join "`n"
+                $includeContent = @($head, $modIncludes, $tail) -join "`n"
+                $modTemplateContent = $modTemplateContent.Replace($includeLine, $includeContent)
+            }
+
+            # write 'compiled' module
+            $modTemplateContent | Out-File -FilePath $modOutFile -Encoding utf8
+            # copy all other files that have not been included 
+            Get-ChildItem -Path $modSourceDir | Where-Object { 
+                ($_.FullName -notin $includedFiles) -And ($_.FullName -ne $modTemplateFile) 
+            } | ForEach-Object {
+                Copy-Item $_.FullName -Recurse -Destination $outDir -Exclude $exclude
+            }
+        } 
+        else {
+            Write-Host '! no INCLUDE instruction found, will copy everything' -ForegroundColor Red
+            Copy-Item -Path "$modSourceDir/*" -Recurse -Destination $outDir -Exclude $exclude
+        }
+    }
+    
 }
 
-task Copy-PowerShellFiles -depends Clean-Artifacts {
-    $tempNuGetDirectory = "$basedir\buildArtifacts\tempNuGetFolders"
-    $exclude = @("bin", "obj", "*.pssproj")
+Task Copy-PowerShellFiles -depends Clean-Artifacts, Compile-Modules {
+    $tempNuGetDirectory = "$basedir/buildArtifacts/tempNuGetFolders"
 
-    Copy-Item -Path $basedir\BuildScripts\chocolateyinstall.ps1 -Destination $tempNuGetDirectory
-    Copy-Item -Path $basedir\BuildScripts\chocolateyUninstall.ps1 -Destination $tempNuGetDirectory    
-    Copy-Item -Path $basedir\BuildScripts\setup.ps1 -Destination $tempNuGetDirectory
-    Copy-Item -Path $basedir\BuildScripts\nuget\Boxstarter.Azure.PreInstall.ps1 -Destination $tempNuGetDirectory
-    Copy-Item -Path $basedir\BuildScripts\BoxstarterChocolateyInstall.ps1 -Destination $tempNuGetDirectory
-    Copy-Item -Path $basedir\BoxstarterShell.ps1 -Destination $tempNuGetDirectory
-    Copy-Item -Path $basedir\BuildScripts\VERIFICATION.txt -Destination $tempNuGetDirectory
-
-    Copy-Item -Path $basedir\Boxstarter.Azure\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.Azure -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.Bootstrapper\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.Bootstrapper -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.Chocolatey\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.Chocolatey -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.Common\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.Common -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.HyperV\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.HyperV -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.TestRunner\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.TestRunner -Exclude $exclude
-    Copy-Item -Path $basedir\Boxstarter.WinConfig\* -Recurse -Destination $tempNuGetDirectory\Boxstarter.WinConfig -Exclude $exclude
+    Copy-Item -Path $basedir/BuildScripts/chocolateyinstall.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BuildScripts/chocolateyUninstall.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BuildScripts/setup.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BuildScripts/nuget/Boxstarter.Azure.PreInstall.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BuildScripts/BoxstarterChocolateyInstall.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BoxstarterShell.ps1 -Destination $tempNuGetDirectory
+    Copy-Item -Path $basedir/BuildScripts/VERIFICATION.txt -Destination $tempNuGetDirectory
 }
 
-task Sign-PowerShellFiles -depends Copy-PowerShellFiles {
-    $timestampServer = "http://timestamp.digicert.com"
+Task Sign-PowerShellFiles -depends Copy-PowerShellFiles {
+    $timestampServer = 'http://timestamp.digicert.com'
     $certPfx = "$env:CHOCOLATEY_OFFICIAL_CERT"
     $certPasswordFile = "$env:CHOCOLATEY_OFFICIAL_CERT_PASSWORD"
+    $tempNuGetDirectory = "$basedir/buildArtifacts/tempNuGetFolders"
+    $powerShellFiles = Get-ChildItem -Path $tempNuGetDirectory -Recurse -Include @('*.ps1', '*.psm1', '*.psd1') -File
 
-    if($certPfx -And $certPasswordFile -And (Test-Path $certPfx) -And (Test-Path $certPasswordFile)) {
+    if ($certPfx -And $certPasswordFile -And (Test-Path $certPfx) -And (Test-Path $certPasswordFile)) {
         $certPassword = Get-Content "$env:CHOCOLATEY_OFFICIAL_CERT_PASSWORD"
         $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certPfx, $certPassword)
-        $tempNuGetDirectory = "$basedir\buildArtifacts\tempNuGetFolders"
-        $powerShellFiles = Get-ChildItem -Path $tempNuGetDirectory -Recurse -Include @("*.ps1", "*.psm1", "*.psd1") -File
-        Set-AuthenticodeSignature -Filepath $powerShellFiles -Cert $cert -TimeStampServer $timestampServer -IncludeChain NotRoot -HashAlgorithm SHA256
+    }
+    elseif ($env:STORE_CHOCOLATEY_OFFICIAL_CERT -eq 'true' -or $env:STORE_DEVTEST_CERT -eq 'true') {
+        $cert = Get-ChildItem Cert:/LocalMachine/My | Where-Object Subject -Like "*$($env:CERT_SUBJECT_NAME)*"
+    }
+
+    if ($cert) {
+        Set-AuthenticodeSignature -FilePath $powerShellFiles -Cert $cert -TimestampServer $timestampServer -IncludeChain NotRoot -HashAlgorithm SHA256
+        Set-AuthenticodeSignature -FilePath "$basedir/BuildScripts/bootstrapper.ps1" -Cert $cert -TimestampServer $timestampServer -IncludeChain NotRoot -HashAlgorithm SHA256
     }
     else {
-        Write-Host "Unable to sign PowerShell files, as unable to locate certificate and/or password."
+        Write-Host 'Unable to sign PowerShell files, as unable to locate certificate and/or password.'
     }
 }
 
-function PackDirectory($path, [switch]$AddReleaseNotes){
-    exec {
-        $releaseNotes = Get-ReleaseNotes
-        Get-ChildItem $path -Recurse -include *.nuspec |
-            ForEach-Object {
-                 if($AddReleaseNotes) {
-                   [xml]$nuspec = Get-Content $_
-                   $oldReleaseNotes = $nuspec.package.metadata.ChildNodes| Where-Object { $_.Name -eq 'releaseNotes' }
-                   $newReleaseNotes = $nuspec.ImportNode($releaseNotes.DocumentElement, $true)
-                   $nuspec.package.metadata.ReplaceChild($newReleaseNotes, $oldReleaseNotes) | Out-Null
-                   $nuspec.Save($_)
-                 }
-                 .$nugetExe pack $_ -OutputDirectory $path -NoPackageAnalysis -version $version
-              }
+function PackDirectory($path, $Version = $version) {
+    Exec {
+        $relPath = $path.Replace($baseDir, '')
+        $relPath = if ($relPath.StartsWith('/')) { $relPath.Substring(1) } else { $relPath }
+        Get-ChildItem $path -Recurse -Include *.nuspec |
+        ForEach-Object {
+            # docker run -ti -v "$($(pwd).Path):/tmp" -w /tmp chocolatey/choco /bin/bash
+            if (Test-IsReleaseBuildOS) {
+                choco pack $_ --OutputDirectory $path --version $version
+            } 
+            else {
+                # WARNING: !!! DRAGONS AHEAD !!!
+                $relItem = $_.FullName.Replace($baseDir, '')
+                $relItem = if ($relItem.StartsWith('/')) { $relItem.Substring(1) } else { $relItem }
+                docker run -t -v "${baseDir}:/tmp" -w /tmp chocolatey/choco /bin/bash -c "choco pack /tmp/$relItem --OutputDirectory /tmp/$relPath --version $Version"
+            }
+        }
     }
-}
-
-function Get-ReleaseNotes {
-    [xml](Get-Content "$baseDir\BuildScripts\releaseNotes.xml")
 }
 
 # Borrowed from Luis Rocha's Blog (http://www.luisrocha.net/2009/11/setting-assembly-version-with-windows.html)
 function Update-AssemblyInfoFiles ([string] $version, [string] $commit) {
-    $assemblyVersionPattern = 'AssemblyVersion\("[0-9]+(\.([0-9]+|\*)){1,3}"\)'
-    $fileVersionPattern = 'AssemblyFileVersion\("[0-9]+(\.([0-9]+|\*)){1,3}"\)'
-    $fileCommitPattern = 'AssemblyTrademark\("([a-f0-9]{40})?"\)'
-    $assemblyVersion = 'AssemblyVersion("' + $version + '")';
-    $fileVersion = 'AssemblyFileVersion("' + $version + '")';
-    $commitVersion = 'AssemblyTrademark("' + $commit + '")';
+    $assemblyVersionPattern = 'AssemblyVersion/("[0-9]+(/.([0-9]+|/*)){1,3}"/)'
+    $fileVersionPattern = 'AssemblyFileVersion/("[0-9]+(/.([0-9]+|/*)){1,3}"/)'
+    $assemblyInformationalVersionPattern = 'AssemblyInformationalVersion/("[0-9]+(/.([0-9]+|/*)){1,3}"/)'
 
-    Get-ChildItem -path $baseDir -r -filter AssemblyInfo.cs | ForEach-Object {
-        $filename = $_.Directory.ToString() + '\' + $_.Name
+    $fileCommitPattern = 'AssemblyTrademark/("([a-f0-9]{40})?"/)'
+    $assemblyVersion = 'AssemblyVersion("' + $version + '")'
+    $fileVersion = 'AssemblyFileVersion("' + $version + '")'
+    $assemblyInformationalVersion = 'AssemblyInformationalVersion("' + $informationalVersion + '")'
+    $commitVersion = 'AssemblyTrademark("' + $commit + '")'
+
+    Get-ChildItem -Path $baseDir -r -Filter AssemblyInfo.cs | ForEach-Object {
+        $filename = $_.Directory.ToString() + '/' + $_.Name
         $filename + ' -> ' + $version
 
         # If you are using a source control that requires to check-out files before
@@ -345,9 +411,10 @@ function Update-AssemblyInfoFiles ([string] $version, [string] $commit) {
         # tf checkout $filename
 
         (Get-Content $filename) | ForEach-Object {
-            ForEach-Object {$_ -replace $assemblyVersionPattern, $assemblyVersion } |
-            ForEach-Object {$_ -replace $fileVersionPattern, $fileVersion } |
-            ForEach-Object {$_ -replace $fileCommitPattern, $commitVersion }
+            ForEach-Object { $_ -replace $assemblyVersionPattern, $assemblyVersion } |
+            ForEach-Object { $_ -replace $fileVersionPattern, $fileVersion } |
+            ForEach-Object { $_ -replace $fileCommitPattern, $commitVersion } |
+            ForEach-Object { $_ -replace $assemblyInformationalVersionPattern, $assemblyInformationalVersion }
         } | Set-Content $filename
     }
 }

@@ -3,11 +3,12 @@ param (
     [switch]$Help,
     [string]$VmName,
     [string]$package,
-    [string]$testName
+    [string]$testName,
+    [string]$buildCounter
 )
 $here = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
 if(-not $env:ChocolateyInstall -or -not (Test-Path "$env:ChocolateyInstall")){
-    Invoke-Expression ((new-object net.webclient).DownloadString("https://bit.ly/psChocInstall"))
+    Invoke-Expression ((new-object net.webclient).DownloadString("https://ch0.co/psChocInstall"))
 }
 
 if(!(Test-Path $env:ChocolateyInstall\lib\Psake*)) { choco install psake --version=4.9.0 -y --no-progress }
@@ -17,6 +18,7 @@ if(!(Test-Path $env:ChocolateyInstall\lib\AzurePowershell*)) { choco install Azu
 if(!(Test-Path $env:ChocolateyInstall\lib\WindowsAzureLibsForNet*)) { choco install WindowsAzureLibsForNet --version=2.5 -y --no-progress }
 if(!(Test-Path $env:ChocolateyInstall\bin\nuget.exe)) { choco install nuget.commandline --version=5.4.0 -y --no-progress }
 if(!(Test-Path $env:ChocolateyInstall\bin\ReportUnit.exe)) { choco install reportunit --version=1.2.1 -y --source https://nuget.org/api/v2 --no-progress }
+if(!(Test-Path $env:ChocolateyInstall\lib\GitVersion.Portable\tools\gitversion.exe)) { choco install gitversion.portable --version=5.10.1 -y --no-progress }
 
 if($Help){
   try {

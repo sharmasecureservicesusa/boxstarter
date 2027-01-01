@@ -17,3 +17,7 @@ branches:
     - master
     - /release/.*/
     - /hotfix/.*/
+
+artifacts:
+  - path: '.\buildArtifacts\Boxstarter.*.zip'
+  - path: '.\buildArtifacts\Boxstarter.*.nupkg'
